@@ -1,0 +1,15 @@
+name: build-round2
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd submission && zip -r ../code.zip . -x '__pycache__/*' && cd ..
+          docker build --platform linux/amd64 -t dreamlight-harness:latest submission
+          docker run --rm dreamlight-harness:latest python -c "import dreamlight.agent; print('import ok')"
+          docker save dreamlight-harness:latest | gzip -n > image.tar.gz
+          sha256sum image.tar.gz code.zip | tee SHA256.txt; ls -lh image.tar.gz code.zip
+      - uses: actions/upload-artifact@v4
+        with: {name: round2, path: "image.tar.gz\ncode.zip\nSHA256.txt"}
