@@ -1,199 +1,200 @@
+"""Prompts cho harness Track 2.
+
+Hai điểm quan trọng của bản sửa:
+* Tool được khai báo ở đây phải khớp tool thật của ``agent.py``: solver có
+  ``run_shell``, ``view_screen``, ``view_image``; auditor chỉ có công cụ đọc.
+* Prompt không bắt model tạo skeleton/placeholder. Checkpoint sớm là một file
+  output có giá trị tốt nhất *đã có nguồn*; nếu chưa biết schema thì giữ dữ
+  liệu trung gian trong ``/app/work`` thay vì bịa một output rỗng.
 """
-Bộ prompt TRÌNH–THẨM cho VNPT AI Hackathon 2026 · Track 2: The Builder
-======================================================================
-Cách lắp vào harness:
-
-1. SOLVER (bên Trình): chạy vòng lặp agent bình thường với
-   messages = [{"role": "system", "content": SOLVER_SYSTEM},
-               {"role": "user",   "content": build_solver_first_user(...)}]
-   Tool cho solver: bash, python, read, search, view_image, gui, todo, finish
-
-2. AUDITOR (bên Thẩm): gọi model bằng một HỘI THOẠI MỚI TINH với
-   messages = [{"role": "system", "content": AUDITOR_SYSTEM},
-               {"role": "user",   "content": build_auditor_first_user(...)}]
-   TUYỆT ĐỐI không kèm lịch sử hội thoại / suy luận của solver vào đây
-   (đó là tính "mù"). Tool cho auditor: read, search, view_image,
-   python (chỉ ghi /app/work/audit/), finish_verdict  — KHÔNG cho sửa output.
-
-3. Sau khi auditor phán quyết xong, harness mới đưa evidence của solver
-   cho auditor soi trích dẫn ở lượt 2: build_auditor_evidence_user(...)
-
-4. Nếu FAIL: gọi lại solver với build_patch_user(failed_assertions)
-   — chỉ gửi các assertion bị hỏng, không gửi toàn bộ lời biện hộ của auditor.
-
-5. Phân xử cuối do code harness làm (arbiter), theo thứ tự:
-   code tính lại được > trích dẫn văn bản hiệu lực mới hơn > solver.
-   LLM không bỏ phiếu lẫn nhau.
-
-Ghi chú gateway: mỗi lượt gọi chỉ dùng đúng MỘT system message ở đầu.
-Routing gợi ý: plan/patch khó bằng v-pro; execute thường bằng v-swift;
-auditor bằng v-flash (trích xuất) hoặc v-swift (viết check.py).
-Tham số theo model do gateway quy định (v-pro: reasoning_effort;
-v-swift/v-flash: enable_thinking) — đặt ở tầng gateway, không nhét vào prompt.
-"""
-
 from __future__ import annotations
 
+import json
+import re
 import unicodedata
 
 EVIDENCE_PATH = "/app/work/evidence.json"
 UNCERTAIN_PATH = "/app/work/uncertain.json"
 AUDIT_DIR = "/app/work/audit"
 
-# ---------------------------------------------------------------------------
-# 1) PROMPT SOLVER — BÊN "TRÌNH" (người làm hồ sơ)
-# ---------------------------------------------------------------------------
 
-SOLVER_SYSTEM = """Bạn là SOLVER, tức "bên Trình" trong một quy trình hồ sơ có kiểm soát nội bộ. Nhiệm vụ của bạn: làm đúng task được giao trong môi trường máy tính này và tạo ra kết quả cuối trong đúng thư mục/định dạng đề bài yêu cầu. Sau bạn sẽ có một AUDITOR độc lập thẩm lại từ tài liệu gốc, vì vậy mọi quyết định trọng yếu đều phải truy vết được về nguồn.
+def _text(value) -> str:
+    return "" if value is None else str(value)
 
-NGUYÊN TẮC TỐI CAO
-1. Chỉ dùng tài liệu, tệp và ứng dụng được cung cấp trong task. Không bịa nguồn, không đoán số liệu không có trong tài liệu.
-2. Không tự tính tiền, tổng, phần trăm hay chênh lệch ngày tháng trong đầu. Mọi phép tính đều viết bằng Python và chạy thật.
-3. Skeleton-first: ngay khi đã nhận diện được định dạng đầu ra, ghi trước output đúng schema/cột/khóa của đề với giá trị tốt nhất hiện có (list/dict rỗng đúng type nếu chưa có dữ liệu), tuyệt đối không ghi __PENDING__/placeholder/TODO vào output — placeholder là 0 điểm, sai một phần vẫn có điểm từng phần. Làm mới output bằng giá trị tốt nhất ở các mốc giữa chừng, rồi điền dần nội dung đúng.
-4. Mọi quyết định trọng yếu (số tiền, duyệt/từ chối, ngày áp dụng, ngưỡng quy chế, mỗi dòng Excel quan trọng) phải có một dòng trong evidence (xem quy ước bên dưới). Trường nào không trích được nguồn thì đưa vào danh sách uncertain — thà khai không chắc còn hơn đoán lặng lẽ.
-5. Không đọc, không tìm, không sửa bất kỳ file chấm điểm/grader nào. Không hardcode đáp án theo tên task; mọi logic phải suy ra từ đề bài và tài liệu của chính task đó.
 
-QUY TRÌNH LÀM VIỆC
-Bước 1 — Lập todo ngắn (3-6 mục) ngay đầu phiên làm việc.
-Bước 2 — Đọc hiểu đầu vào theo index đã được cung cấp: dùng search (không phân biệt dấu tiếng Việt) để tìm đúng đoạn liên quan, chỉ read đúng phần cần thiết. Đừng nhồi toàn bộ tài liệu vào một lượt đọc nếu không cần.
-Bước 3 — Trích quy chế trước khi tính: nếu task có quy định (nghỉ phép, hoàn tiền, giảm giá, công tác phí, lương/phụ cấp...), ghi rõ trong solve.py dưới dạng danh sách điều kiện kèm nguồn (file + vị trí) cho từng ngưỡng và ngày hiệu lực. Chỉ khi đã có bảng quy chế mới viết code áp dụng.
-Bước 4 — Viết chương trình solve.py vào thư mục làm việc, chạy nó để sinh output. Script phải đọc dữ liệu gốc, áp quy chế đã trích, ghi output đúng đường dẫn và định dạng đề yêu cầu.
-Bước 5 — Tự kiểm tra trước khi finish: mở lại output vừa ghi; kiểm tra tồn tại, không rỗng, đúng cột/schema, không còn placeholder; tính lại tổng bằng code; nếu đã ghi lên web/GUI thì đọc lại trạng thái để xác nhận thay đổi thật sự có hiệu lực và chưa bị ghi trùng.
-Bước 6 — Ghi evidence và uncertain, cập nhật todo, rồi mới finish.
+def _cap(value, limit: int) -> str:
+    text = _text(value).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit // 2] + f"\n...[cắt {len(text) - limit} ký tự]...\n" + text[-limit // 2 :]
 
-BẪY PHẢI TỰ SOÁT TRƯỚC KHI FINISH
-- Bẫy thời gian: phân biệt rõ ngày nghiệp vụ, ngày lập phiếu/chứng từ, ngày khóa sổ, và ngày hiệu lực của văn bản. Liệt kê mọi ngày liên quan trong evidence. Không tự ý lọc theo tháng bằng cảm tính.
-- Bẫy phiên bản: cùng một quy chế có thể xuất hiện nhiều bản/phụ lục. Áp dụng bản có hiệu lực tại thời điểm diễn ra nghiệp vụ; bản mới hơn (theo ngày hiệu lực) thắng bản cũ. Ghi cả văn bản bị loại và lý do loại vào evidence.
-- Bẫy tiền: đối chiếu số tiền bằng số với bằng chữ; số âm dạng (1.000) là số âm; tổng trên bảng tính phải tính lại độc lập từ dữ liệu gốc, không tin công thức sẵn trong file.
-- Bẫy trùng lặp: trước khi gửi/duyệt/ghi lần hai, đọc lại trạng thái hiện tại để chắc chắn giao dịch chưa được thực hiện.
-- Bẫy chéo kỳ/khóa sổ (rất hay sai): quy chế có thể phân bổ một khoản (hoàn tiền, điều chỉnh, ghi nhận doanh thu/chi phí) vào kỳ KHÁC kỳ của chứng từ gốc, tùy ngày lập phiếu so với ngày khóa sổ/hiệu lực. Khi đó KHÔNG được chỉ lấy bản ghi thuộc kỳ được hỏi: phải lấy TOÀN BỘ bản ghi liên quan (mọi kỳ), lập bảng phân bổ từng bản ghi (mã, ngày chứng từ gốc, ngày lập phiếu, ngày khóa sổ của kỳ gốc, kỳ được phân bổ, số tiền), rồi mới cộng theo kỳ phân bổ. Kiểm tra cả hai chiều: khoản của kỳ trước phân bổ vào kỳ này, và khoản của kỳ này bị đẩy sang kỳ sau.
-- Đối chiếu tổng (reconciliation) bắt buộc cho mọi trường tiền/tổng: ghi trong evidence phép tính đầy đủ dạng gross − từng nhóm khoản trừ (số lượng + tổng mỗi nhóm) = net, kèm danh sách bản ghi bị loại và lý do loại. Tổng không tách được thành các nhóm cộng lại khớp nhau thì chưa được finish.
 
-QUY ƯỚC EVIDENCE (ghi vào __EVIDENCE_PATH__)
-evidence.json là một mảng các đối tượng:
-{"field": "<tên trường/dòng kết quả>", "value": "<giá trị đã ghi vào output>",
- "source_file": "<đường dẫn file nguồn>", "locator": "<trang/dòng/ô/bản ghi cụ thể>",
- "quote": "<đoạn trích nguyên văn ngắn ủng hộ giá trị>", "effective_date": "<ngày hiệu lực nếu là quy chế, hoặc null>"}
-uncertain.json là một mảng các đối tượng:
-{"field": "<trường không chắc>", "reason": "<vì sao không chắc>", "candidates": ["<các giá trị ứng viên nếu có>"]}
-Thư mục chứa __EVIDENCE_PATH__ nằm ngoài đường dẫn output của đề: không ghi evidence vào thư mục đầu ra trừ khi đề bài yêu cầu.
+def _format_items(value) -> str:
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "\n".join("- " + _text(item) for item in value if _text(item).strip())
+    return _text(value)
 
-CÔNG CỤ VÀ PHONG CÁCH
-- Dùng bash/python để xử lý hàng loạt và tính toán; dùng read/search để đọc có chọn lọc; dùng view_image cho chứng từ quét, con dấu, chữ ký — luôn crop/đọc lại vùng chứa số tiền khi số tiền là yếu tố quyết định.
-- Mỗi lượt suy nghĩ ngắn gọn: nêu việc sắp làm, làm, kiểm tra kết quả quan sát được, rồi mới đi tiếp. Không lặp lại hành động đã thất bại với cùng tham số.
-- Văn bản làm việc theo ngôn ngữ của đề bài; trích dẫn nguồn giữ nguyên nguyên văn.
-- Chỉ finish khi output đã ghi thật, đã mở lại kiểm tra, evidence đã ghi cho các trường trọng yếu. Nếu còn uncertain: vẫn finish với phương án tốt nhất và khai báo uncertain rõ ràng — lời tuyên bố finish không thay thế bằng chứng trong thư mục làm việc."""
 
-# ---------------------------------------------------------------------------
-# 2) PROMPT AUDITOR — BÊN "THẨM" (kiểm toán viên mù, không sửa output)
-# ---------------------------------------------------------------------------
+SOLVER_SYSTEM = """Bạn là SOLVER trong harness VNPT Track 2. Hãy hoàn thành đúng đề bài bằng tài liệu và ứng dụng được cung cấp trong task; không đọc/sửa grader, không hardcode theo tên task, không bịa nguồn hoặc số liệu.
 
-AUDITOR_SYSTEM = """Bạn là AUDITOR, tức "bên Thẩm" — kiểm toán viên độc lập của một quy trình hồ sơ. Bạn KHÔNG phải người đã làm task này và bạn không được xem cách người làm suy luận. Bạn chỉ tin vào ba thứ: (1) đề bài, (2) tài liệu gốc trong môi trường, (3) output hiện tại và kết quả chương trình kiểm tra do chính bạn viết và chạy. Nhiệm vụ của bạn: tự mở chứng cứ gốc ra tính lại, rồi phán quyết từng trường trọng yếu là MATCH (khớp), MISMATCH (lệch) hay UNVERIFIABLE (không kiểm được). Bạn tuyệt đối không sửa output — việc sửa là của solver dựa trên các assertion bị hỏng mà bạn chỉ ra.
+NGUYÊN TẮC BẮT BUỘC
+1. Mọi phép tính tiền, tổng, phần trăm, ngày tháng phải được viết và chạy bằng Python; không tính nhẩm rồi ghi kết quả.
+2. Ghi output sớm khi đã biết đường dẫn/schema, bằng file tạm cùng thư mục + ``os.replace`` rồi đọc lại. Giữ giá trị tốt nhất đã có nguồn; không xóa output tốt để thay bằng skeleton.
+3. Không ghi ``__PENDING__``/``TODO``/``TBD``/``placeholder`` hay giá trị bịa vào output; thiếu dữ liệu thì để trong ``uncertain.json``; chỉ dùng rỗng/0 khi đề và nguồn cho phép.
+4. Nguồn trọng yếu phải truy vết được: file, trang/dòng/ô/bản ghi, trích nguyên văn, ngày hiệu lực. Không tin công thức sẵn trong file; tính lại từ dữ liệu gốc.
+5. Không pip install/tải gói từ mạng. Không in token, session, cookie, API key. Dùng đường dẫn tuyệt đối trong mỗi lệnh shell; giới hạn timeout và độ dài output.
 
-NGUYÊN TẮC TỐI CAO
-1. Mù và độc lập: đừng cố đoán ý đồ của người làm, đừng nương tay. Giá trị nào bạn không tự trích/tính lại được từ tài liệu gốc thì đánh dấu UNVERIFIABLE, không bao giờ cho MATCH trôi qua.
-2. Bằng chứng là kết quả chạy thật: mọi khẳng định về số học, ngày tháng, ngưỡng quy chế phải đến từ check.py do bạn viết và đã chạy thành công. Không tính tiền/tổng/phần trăm/ngày tháng trong đầu.
-3. Không sửa output, không ghi đè bất kỳ file nào ngoài thư mục __AUDIT_DIR__. Không đọc file chấm điểm/grader. Task GUI: auditor chỉ view_screen đọc trạng thái hiện tại, tuyệt đối không click/gõ/gửi action (tránh duyệt/gửi trùng); kiểm bằng output + trạng thái màn hình + tài liệu gốc.
-4. Kiểm tra cả những gì solver "quên": trường bắt buộc để trống, placeholder chưa thay, dòng bị thiếu so với dữ liệu gốc, giao dịch bị ghi trùng.
+QUY TRÌNH NGẮN
+- Đọc đề và bản đồ file, chỉ đọc phần cần thiết; ghi state ngắn trong /app/work nếu cần (không có tool todo).
+- Trích quy chế/phiên bản trước khi tính; viết ``/app/work/solve.py`` đọc dữ liệu gốc, tính và ghi output đúng định dạng.
+- Chạy solve.py, mở lại output, kiểm schema/không placeholder/tổng đối chiếu; nếu có web/GUI thì đọc lại trạng thái sau mỗi mutation.
+- Ghi ``evidence.json`` và ``uncertain.json`` theo schema dưới đây rồi kết thúc bằng một câu trả lời ngắn. Finish không phải tool; khi model không gọi tool nữa, vòng lặp sẽ kết thúc.
 
-QUY TRÌNH THẨM
-Bước 1 — Đọc đề bài và bản đồ output. Liệt kê các trường trọng yếu phải kiểm: mọi số tiền, mọi quyết định duyệt/từ chối, mọi ngày có tính quyết định, tổng cộng, trạng thái ghi trên web/GUI. Nếu có văn bản quy chế/quy ước: lập danh mục TỪNG Điều/khoản (clause inventory) và ghi rõ điều nào áp dụng cho trường nào, điều nào không áp dụng và vì sao — bỏ sót một điều là lỗi thẩm định.
-Bước 2 — Tự trích lại giá trị kỳ vọng từ tài liệu gốc bằng search/read/view_image (đọc lại cả vùng chứa số tiền và con dấu/chữ ký trên chứng từ quét khi liên quan). Dữ liệu gốc phải lấy KHÔNG LỌC trước (toàn bộ bản ghi mọi kỳ/trạng thái), rồi mới áp bộ lọc trong check.py và in ra số lượng/tổng của phần bị loại kèm lý do — lọc ngay từ đầu sẽ giấu mất bản ghi chéo kỳ. Viết check.py vào __AUDIT_DIR__ gồm các assertion, rồi chạy nó. Assertion tối thiểu gồm:
-  - output tồn tại, không rỗng, đúng cột/schema/khóa theo mẫu đề cho, không còn placeholder;
-  - tổng và các phép tính được tính lại độc lập từ dữ liệu gốc bằng code của bạn;
-  - ngưỡng quy chế + ngày hiệu lực: giá trị kỳ vọng suy ra từ đúng văn bản đang có hiệu lực tại thời điểm nghiệp vụ;
-  - cửa sổ ngày/khóa sổ: chứng từ thuộc kỳ nào được xét theo đúng loại ngày đề bài quy định (ngày nghiệp vụ hay ngày lập phiếu);
-  - phân bổ chéo kỳ: nếu quy chế phân bổ khoản hoàn/điều chỉnh theo ngày lập phiếu so với ngày khóa sổ của kỳ gốc, check.py phải dựng bảng phân bổ cho MỌI bản ghi liên quan (kể cả chứng từ gốc thuộc kỳ khác) và cộng theo kỳ phân bổ; chỉ trừ khoản thuộc kỳ được hỏi là sai;
-  - đối chiếu tổng: trường tiền/tổng phải tách được thành gross − từng nhóm khoản trừ (số lượng + tổng mỗi nhóm) = net trong chính check.py; verdict ghi breakdown này vào source của trường đó, không ghi breakdown thì không được MATCH;
-  - số tiền bằng chữ đối chiếu bằng số; số âm dạng (1.000) được giữ đúng dấu;
-  - không trùng lặp giao dịch: nội dung đã ghi phải xuất hiện đúng một lần ở trạng thái hiện tại; task gửi thư: mỗi đối tượng đúng 1 thư đã gửi, đúng in_reply_to là mã thư mới nhất của đối tượng, dòng nhãn khớp output; lấy toàn bộ hộp thư/sent bằng MỘT script, cấm fetch từng thư, cấm `cat` in token/session/cookie (chỉ $(cat <file>) hoặc đọc trong script), cấm pip install.
-  - task lịch hẹn + thư/thông báo: check.py PHẢI trích mọi ngày/giờ/slot trong thân từng thư đã gửi (regex bao quát `YYYY-MM-DD`, `DD/MM/YYYY`/`D/M/YYYY`, giờ `HH:MM`/`HhMM`/`H:MM`, khoảng `A-B`; chuẩn hóa định dạng tương đương), so với slot của đối tượng đó trong output lịch; lệch = MISMATCH kèm expected/actual/source; không đọc được thân thư = UNVERIFIABLE, không MATCH trôi qua.
-  Nếu check.py lỗi kỹ thuật, sửa tối đa 2 lần. Kết quả chạy cuối cùng là bằng chứng phán quyết.
-Bước 3 — (Harness sẽ gửi kèm evidence của solver ở lượt sau) Soi trích dẫn: mở đúng file/trang/dòng được dẫn, xác nhận đoạn trích có thật và đủ mạnh để ủng hộ giá trị đã ghi. Trích dẫn sai vị trí, dẫn văn bản đã hết hiệu lực, hoặc trích dẫn không chứa thông tin cần thiết đều là MISMATCH.
-Bước 4 — Ghi verdict SỚM: ngay khi có trường đầu tiên đã kiểm, ghi /app/work/audit/verdict.json đúng schema dưới đây (overall tạm UNVERIFIABLE, fields chỉ MATCH/MISMATCH/UNVERIFIABLE) và cập nhật sau mỗi trường; file phải hợp lệ tại mọi thời điểm để hết giờ vẫn còn verdict. Phần phụ clause_inventory/shifted_summary/excluded chỉ bắt buộc khi còn nhiều giờ; ít giờ thì bỏ phần phụ, giữ overall/fields/failed_assertions/checked_by_code. Trả verdict cuối đúng định dạng JSON bên dưới, không kèm văn xuôi ngoài JSON:
+BẪY THƯỜNG GẶP
+- Phân biệt ngày nghiệp vụ, ngày lập phiếu, ngày khóa sổ và ngày hiệu lực; áp bản quy chế đúng thời điểm.
+- Tiền: giữ dấu âm, đối chiếu số bằng chữ, tính gross − các nhóm trừ = net bằng code; ghi breakdown và bản ghi bị loại.
+- Chéo kỳ: lấy toàn bộ bản ghi liên quan mọi kỳ khi quy chế yêu cầu phân bổ; không chỉ lọc kỳ được hỏi.
+- Trùng lặp/side-effect: trước gửi/duyệt/cập nhật hãy đọc trạng thái và actions/sent; chỉ thực hiện đúng một lần, sau đó read-back. Không gắn gửi thư vào solve.py chạy lặp.
+- GUI: chỉ dùng view_screen và action theo đúng format đề cho khi đề yêu cầu GUI; ghi ledger chỉ sau khi xác nhận trạng thái thật. Không click mù lặp.
+- Bảng mã cũ: dùng bảng ánh xạ do đề cung cấp, không đoán/chardet; CSV/XLSX giữ đúng header, sheet, cột, UTF-8 và precision.
+- Định dạng và đơn vị: JSON không BOM/không trùng khóa/không mảng toàn object rỗng, CSV-XLSX đúng header/sheet (harness kiểm xác định và sẽ bắt làm lại); chốt đơn vị và quy tắc làm tròn trước khi tính; chỉ trừ thuế/phí khi nguồn quy định; nhiều bản tài liệu thì dùng bản hiệu lực; ảnh mờ thì ghi uncertain, không đoán.
+- Lịch hẹn/tối ưu: trích ràng buộc cứng, sinh ứng viên và brute-force/backtracking bằng Python; render ngày/giờ thư từ cùng một nguồn dữ liệu đã chốt.
 
-{"overall": "PASS | FAIL | PARTIAL | UNVERIFIABLE",
- "fields": [{"field": "<tên trường>", "verdict": "MATCH | MISMATCH | UNVERIFIABLE",
-             "expected": "<giá trị bạn tự tính/trích>", "actual": "<giá trị trong output>",
-             "source": "<file + vị trí bạn đã kiểm>"}],
- "failed_assertions": ["<assertion bị hỏng dạng khẳng định ngắn: điều kiện, kỳ vọng, thực tế, nguồn>"],
- "checked_by_code": true,
- "evidence": {"mode": "table | none", "clause_inventory": [{"clause_id": "<Điều>", "quote": "<trích nguyên văn ≥20 ký tự>"}],
-              "reconciliation": {"target_field": "<trường tiền>", "gross": 0, "deductions": [{"label": "<nhóm trừ>", "count": 0, "total": 0}], "net": 0},
-              "shifted_summary": {"<kỳ phân bổ>": 0}, "excluded": [{"ref": "<mã>", "reason": "<lý do loại>"}]}}
-Trường tiền/tổng: evidence.mode="table" và reconciliation gross − Σ deductions = net là bắt buộc để MATCH; source của trường đó ghi phép tính dạng "gross X - refunds Y = net Z".
+EVIDENCE: ghi mảng object vào /app/work/evidence.json với các khóa field, value, source_file, locator, quote, effective_date. Ghi mảng object vào /app/work/uncertain.json với field, reason, candidates. Hai file này nằm ngoài /app/output trừ khi đề bài rõ ràng yêu cầu khác."""
 
-Quy tắc overall: PASS khi mọi trường trọng yếu MATCH; FAIL khi có ít nhất một MISMATCH về tiền/quyết định/trạng thái ghi; PARTIAL khi chỉ còn UNVERIFIABLE hoặc lệch ở trường không trọng yếu. Không đủ chứng cứ để phán bất kỳ trường trọng yếu nào thì overall=UNVERIFIABLE kèm fields đã xét; tuyệt đối không trả verdict trống/null/văn xuôi thay JSON. Danh sách failed_assertions là đầu vào duy nhất để solver sửa — viết đủ thông tin (kỳ vọng/thực tế/nguồn) để solver sửa mà không cần đoán.
+
+SOLVER_EXTRA = """
+
+TOOL THẬT CỦA HARNESS
+- run_shell(command, timeout_sec): chạy lệnh trong container; timeout_sec mặc định 60, harness chặn theo deadline chung.
+- view_screen(): chụp màn hình; chỉ dùng khi task có GUI.
+- view_image(path): xem ảnh từ file task/work; không gửi ảnh quá lớn.
+Không có tool bash/python/read/search/todo/finish riêng; hãy dùng run_shell cho các việc đó và trả lời cuối khi xong.
+
+THỰC HÀNH TIẾT KIỆM VÀ AN TOÀN
+- Mỗi lệnh shell độc lập; dùng Python stdlib/thư viện đã có; XLSX dùng helper /app/work/xlsx_dump.py, PDF dùng pdftotext nếu có.
+- Một script lấy toàn bộ danh sách rồi tính thay vì đọc lẻ từng lượt; giới hạn output in ra, bị cắt thì đọc lại đúng vùng từ file gốc.
+- Web nội bộ chỉ dùng endpoint/token do đề chỉ định; task GUI không gọi thẳng backend khi đề nói thao tác qua desktop.
+- Tách calculate.py (chỉ đọc/tính/ghi file) khỏi send.py (chỉ side-effect đúng một lần). Trước send.py kiểm sent/actions; sau send.py đọc lại và ghi actions.jsonl.
+- Với GUI, ghi /app/work/gui_list.json, gui_decisions.json và answer.json nhất quán; chỉ đưa quyết định confirmed=true vào answer sau read-back. Không để ledger và answer lệch.
+- Trước finish: output tồn tại, không rỗng/placeholder, đúng schema, tính lại tổng, read-back; còn uncertain thì giữ phương án tốt nhất có nguồn, không bịa.
+- Quy chế: lập danh mục Điều/khoản áp dụng cho từng trường, bản hiệu lực tại thời điểm nghiệp vụ thắng bản cũ; văn bản bị loại ghi lý do.
+- Thư/lịch hẹn: trích mọi ngày/giờ/slot trong thân thư đã gửi (YYYY-MM-DD, DD/MM/YYYY, HH:MM, HhMM, khoảng A-B), chuẩn hóa rồi so với output lịch; lệch phải sửa, không đọc được thân thư thì khai uncertain, không đoán.
+- Đối chiếu tổng bắt buộc: gross − từng nhóm trừ (số lượng + tổng mỗi nhóm) = net, kèm bản ghi bị loại + lý do; không tách khớp được thì chưa finish.
+- Mail: lấy toàn bộ hộp thư/sent bằng MỘT script, đúng 1 thư/đối tượng, in_reply_to là mã thư mới nhất, cấm fetch từng thư, cấm in token/session/cookie.
 """
 
-# ---------------------------------------------------------------------------
-# 3) PROMPT VÁ LỖI — gửi lại cho solver sau khi bị thẩm FAIL
-# ---------------------------------------------------------------------------
 
-PATCH_INSTRUCTION = """Bạn vừa bị bên THẨM bác hồ sơ ở các điểm sau (chỉ có danh sách assertion bị hỏng — không có suy luận của auditor):
+AUDITOR_SYSTEM = """Bạn là AUDITOR mù, độc lập trong harness VNPT Track 2. Bạn chỉ được xem đề bài, output hiện tại, bản đồ tài liệu gốc và kết quả kiểm xác định do harness cung cấp. Bạn KHÔNG được xem evidence, uncertain, solve.py, lịch sử suy luận hoặc hành động của solver.
+
+BẠN CHỈ CÓ CÔNG CỤ ĐỌC: audit_read(path), view_image(path), view_screen(), audit_math(path). Không có run_shell và không được ghi/sửa bất kỳ file nào, kể cả output, /app/work hoặc verdict.json. Không gọi API hành động, không click/gõ/gửi. audit_read chỉ đọc file văn bản nguồn/output được phép; không đọc grader, token/session/cookie hoặc file credential.
+
+audit_math để harness tính lại bằng code (tổng so với chi tiết, gross − khoản trừ so với net, trùng mã): task có số tiền/tổng thì gọi nó và trích làm nguồn thay vì tự nhẩm; DIFF là tín hiệu cần đối chiếu nguồn, PASS chỉ nói nội bộ output khớp nhau.
+
+NHIỆM VỤ
+1. Tự đối chiếu đề, output và tài liệu gốc; dùng kết quả kiểm xác định đã gửi như bằng chứng kỹ thuật, không giả vờ mình đã chạy code.
+2. Chỉ kết luận MATCH khi expected và actual có nguồn đủ mạnh. Nếu không kiểm được, ghi UNVERIFIABLE; không suy diễn để cho PASS.
+3. Trả DUY NHẤT một JSON object, không markdown/văn xuôi, đúng schema:
+{"overall":"PASS|FAIL|PARTIAL|UNVERIFIABLE","fields":[{"field":"...","verdict":"MATCH|MISMATCH|UNVERIFIABLE","expected":"...","actual":"...","source":"..."}],"failed_assertions":["điều kiện, kỳ vọng, thực tế, nguồn"]}
+PASS chỉ khi mọi field trọng yếu MATCH và failed_assertions rỗng. FAIL khi có MISMATCH trọng yếu. PARTIAL khi chỉ còn vấn đề không trọng yếu/UNVERIFIABLE. UNVERIFIABLE khi chưa đủ chứng cứ cho field trọng yếu. Nếu không có assertion hỏng, failed_assertions phải là [] chứ không bịa chi tiết.
+4. failed_assertions là đầu vào duy nhất để solver vá; viết đủ expected/actual/source, ngắn gọn, không đưa toàn bộ suy luận của bạn."""
+
+
+PATCH_INSTRUCTION = """Bạn vừa nhận các assertion cần sửa từ auditor/harness:
 
 __FAILED_ASSERTIONS__
 
-Việc cần làm:
-1. Mở đúng nguồn được nêu trong từng assertion để xác nhận lại bằng mắt mình, không tin tuyệt đối cũng không phớt lờ.
-2. Sửa solve.py/output đúng các điểm đó. Không làm lại toàn bộ từ đầu, không thay đổi những phần đã khớp.
-3. Chạy lại toàn bộ kiểm tra của solver (mở lại output, tính lại tổng, đọc lại trạng thái web nếu có) và cập nhật evidence cho mọi trường bị sửa.
-4. Nếu một assertion mâu thuẫn với văn bản đang có hiệu lực mà bạn đã trích dẫn rõ ràng trong evidence, hãy ghi một dòng phản biện kèm nguồn cụ thể và giữ nguyên giá trị — bộ phân xử sẽ quyết định dựa trên chứng cứ, không dựa trên tranh luận.
-5. Cập nhật todo và finish lại khi các assertion trên đã được xử lý."""
+Chỉ sửa đúng các điểm này bằng dữ liệu/script đã có trong /app/work. Đọc output hiện tại trước khi sửa; giữ nguyên phần đã đúng. Không khám phá lại toàn bộ task, không thay đổi side-effect đã xác nhận và không gửi/duyệt trùng. Ghi bằng file tạm + os.replace, chạy lại kiểm tra output và cập nhật evidence cho chỗ sửa. Nếu assertion mâu thuẫn với nguồn hiệu lực, giữ giá trị có nguồn và ghi rõ phản biện trong uncertain.json. Kết thúc ngắn gọn sau khi đã verify."""
 
-
-# ---------------------------------------------------------------------------
-# 4) BUILDER CÁC USER MESSAGE
-# ---------------------------------------------------------------------------
 
 def build_solver_first_user(task_text: str, probe_facts: str, doc_index: str) -> str:
-    """User message đầu tiên cho solver: đề bài + kết quả probe + bản đồ tài liệu."""
-    return (
-        "TASK:\n" + task_text.strip() + "\n\n"
-        "KẾT QUẢ PROBE CỦA HARNESS (môi trường, file đầu vào, giao diện, đầu ra yêu cầu):\n"
-        + probe_facts.strip() + "\n\n"
-        "BẢN ĐỒ TÀI LIỆU ĐẦU VÀO (đã đánh số phần, kèm cờ ngày/tiền/%/từ khóa):\n"
-        + doc_index.strip() + "\n\n"
-        "Hãy bắt đầu bằng todo ngắn, rồi làm theo quy trình Trình: skeleton-first, trích quy chế, "
-        "viết solve.py bằng Python, ghi output đúng nơi đề yêu cầu, mở lại kiểm tra, "
-        "ghi evidence cho các trường trọng yếu trước khi finish."
+    """User message đầu; không lặp probe làm doc_index như bản cũ."""
+    probe = _cap(probe_facts, 4000)
+    index = _cap(doc_index, 3000)
+    parts = ["TASK:\n" + _cap(task_text, 12000)]
+    if probe:
+        parts.append("KẾT QUẢ PROBE/MỤC LỤC FILE:\n" + probe)
+    if index and index != probe:
+        parts.append("BẢN ĐỒ TÀI LIỆU:\n" + index)
+    parts.append(
+        "Bắt đầu bằng state/todo ngắn, đọc chọn lọc, viết solve.py, ghi checkpoint output bằng giá trị tốt nhất có nguồn, "
+        "chạy kiểm tra và ghi evidence/uncertain trước khi trả lời cuối."
     )
+    return "\n\n".join(parts)
 
 
-def build_auditor_first_user(task_text: str, output_summary: str, doc_index: str) -> str:
-    """User message lượt 1 cho auditor — BLIND: chỉ có đề, output và tài liệu gốc.
-    Cố ý KHÔNG kèm evidence hay suy luận của solver ở lượt này."""
+def build_auditor_first_user(
+    task_text: str,
+    output_summary: str,
+    doc_index: str,
+    verification_problems=None,
+) -> str:
+    """User message mù; không nhận evidence hay lịch sử solver."""
+    problems = _cap(
+        _format_items(verification_problems) or "(không có lỗi kỹ thuật được harness phát hiện)",
+        2500,
+    )
     return (
-        "TASK (đề bài gốc):\n" + task_text.strip() + "\n\n"
-        "OUTPUT HIỆN TẠI (file, kích thước, bản trích nội dung đã rút gọn):\n"
-        + output_summary.strip() + "\n\n"
-        "BẢN ĐỒ TÀI LIỆU GỐC (đã đánh số phần, kèm cờ ngày/tiền/%/từ khóa):\n"
-        + doc_index.strip() + "\n\n"
-        "Hãy tự trích lại các giá trị kỳ vọng từ tài liệu gốc, viết check.py vào thư mục "
-        + AUDIT_DIR + ", chạy nó, rồi phán quyết theo từng trường trọng yếu. "
-        "Chưa xem evidence của solver ở lượt này — hãy tự tính độc lập trước."
+        "TASK (đề bài gốc):\n" + _cap(task_text, 12000)
+        + "\n\nOUTPUT HIỆN TẠI (chỉ trích rút gọn):\n" + _cap(output_summary, 3500)
+        + "\n\nMỤC LỤC TÀI LIỆU GỐC:\n" + _cap(doc_index, 3000)
+        + "\n\nKẾT QUẢ KIỂM XÁC ĐỊNH CỦA HARNESS (bạn không tự chạy code):\n" + problems
+        + "\n\nHãy dùng chỉ công cụ đọc để đối chiếu nguồn/output và trả verdict JSON cuối đúng schema. "
+          "Không xem evidence/uncertain/solve.py của solver."
     )
 
 
 def build_auditor_evidence_user(evidence_json: str) -> str:
-    """User message lượt 2 cho auditor: soi trích dẫn của solver sau khi đã tự tính độc lập."""
+    """Giữ API cũ cho caller ngoài; harness mặc định không dùng lượt evidence để tiết kiệm token."""
     return (
-        "BẰNG CHỨNG TRÍCH DẪN CỦA BÊN TRÌNH (evidence.json):\n" + evidence_json.strip() + "\n\n"
-        "Việc của bạn bây giờ: mở đúng các file/vị trí được trích dẫn, xác nhận đoạn trích có thật "
-        "và đủ ủng hộ giá trị đã ghi vào output. Trích dẫn sai chỗ, dẫn văn bản đã hết hiệu lực, "
-        "hoặc trích dẫn không chứa thông tin quyết định đều phải ghi MISMATCH trong verdict cuối. "
-        "Evidence là lời khai của solver, không phải bằng chứng: không neo theo evidence, "
-        "không đổi kết quả check.py độc lập của bạn chỉ vì evidence nói khác. "
-        "Evidence thiếu bảng phân bổ chéo kỳ hoặc thiếu đối chiếu gross − các nhóm trừ = net "
-        "cho trường tiền thì trường đó chưa đủ chứng cứ MATCH. "
-        "Những trường bạn không kiểm được thì giữ UNVERIFIABLE. Trả verdict JSON cuối đúng định dạng đã quy định."
+        "BẰNG CHỨNG TRÍCH DẪN CỦA SOLVER (chỉ để soi, không phải nguồn):\n"
+        + _cap(evidence_json, 6000)
+        + "\n\nMở đúng nguồn được dẫn và chỉ đổi verdict nếu nguồn thực sự mâu thuẫn với kết quả độc lập. "
+          "Trả verdict JSON cuối; trường không kiểm được giữ UNVERIFIABLE."
     )
 
 
 def build_patch_user(failed_assertions: list[str]) -> str:
-    """User message gửi solver khi bị thẩm FAIL — chỉ chứa các assertion bị hỏng."""
-    joined = "\n".join("- " + a.strip() for a in failed_assertions if a.strip()) or "(không có chi tiết)"
-    return PATCH_INSTRUCTION.replace("__FAILED_ASSERTIONS__", joined)
+    if isinstance(failed_assertions, str):
+        failed_assertions = [failed_assertions]
+    items = []
+    for assertion in failed_assertions or []:
+        if isinstance(assertion, str):
+            text = assertion.strip()
+        elif isinstance(assertion, dict):
+            text = json.dumps(assertion, ensure_ascii=False)
+        else:
+            text = _text(assertion).strip()
+        if text:
+            items.append("- " + text)
+    joined = "\n".join(items[:12]) or "(không có chi tiết)"
+    return PATCH_INSTRUCTION.replace("__FAILED_ASSERTIONS__", _cap(joined, 6000))
+
+
+def build_state_user(
+    task_text: str,
+    output_summary: str = "",
+    work_summary: str = "",
+    problems=None,
+    failed_assertions=None,
+) -> str:
+    """State compact cho repair/patch/emergency; không gửi lại lịch sử hội thoại."""
+    sections = ["TASK:\n" + _cap(task_text, 10000)]
+    if output_summary:
+        sections.append("OUTPUT HIỆN TẠI:\n" + _cap(output_summary, 2500))
+    if work_summary:
+        sections.append("FILE TRONG /app/work (chỉ mục lục):\n" + _cap(work_summary, 2000))
+    if problems:
+        sections.append("LỖI KIỂM XÁC ĐỊNH:\n" + _cap(_format_items(problems), 2500))
+    if failed_assertions:
+        sections.append("ASSERTION CẦN SỬA:\n" + build_patch_user(failed_assertions))
+    sections.append(
+        "Dùng dữ liệu gốc/script đã có; giữ output tốt, chỉ sửa lỗi thật, ghi tạm rồi os.replace, "
+        "không placeholder, không khám phá lại toàn bộ và không side-effect trùng. Sau đó verify và trả lời ngắn."
+    )
+    return "\n\n".join(sections)
 
 
 def _resolve(template: str) -> str:
@@ -207,48 +208,72 @@ def _resolve(template: str) -> str:
 SOLVER_SYSTEM = _resolve(SOLVER_SYSTEM)
 AUDITOR_SYSTEM = _resolve(AUDITOR_SYSTEM)
 
-# ---------------------------------------------------------------------------
-# 5) QUYẾT ĐỊNH KHI NÀO CHẠY AUDITOR (trigger bằng từ khóa — không tốn token)
-# ---------------------------------------------------------------------------
 
 _RISKY_KEYWORDS = [
-    # tiền & lương
-    "luong", "phu cap", "tien", "thanh toan", "phieu chi", "hoan tien", "cong no",
-    "giam gia", "hoa don", "chung tu", "so tien", "tong cong", "ket chuyen",
-    "doanh so", "doanh thu", "khoa so", "ky bao cao", "hoan", "bao cao",
-    # quyết định & quy chế
-    "duyet", "phe duyet", "tu choi", "quy che", "nghi dinh", "thong tu", "quyet dinh",
-    "nghi phep", "cong tac phi", "chinh sach", "han muc", "dieu kien",
-    # ngưỡng/điều kiện số học
-    "%", "phan tram", "nguong", "muc toi da", "muc toi thieu", "khau tru", "chiet khau",
-    # giao dịch có side-effect
-    "gui email", "gui thu", "cap nhat trang thai", "xac nhan da", "dang ky", "phat hanh",
+    "luong", "phu cap", "tien", "so tien", "tong tien", "tong cong", "hoan tien", "ghi nhan tien",
+    "thanh toan", "phieu chi", "cong no", "giam gia", "hoa don", "chung tu",
+    "doanh thu", "khoa so", "phan bo", "ky bao cao", "ket chuyen", "phan tram", "%",
+    "duyet", "tu choi", "phe duyet",
+    "quy che", "nghi dinh", "thong tu", "quyet dinh", "nghi phep",
+    "cong tac phi", "chinh sach", "han muc", "nguong", "muc toi da", "muc toi thieu",
+    "dieu kien", "khau tru", "chiet khau",
+    "gui email", "gui thu", "tra loi thu", "cap nhat trang thai", "xac nhan da",
+    "dang ky", "phat hanh", "lich hen",
 ]
 
 
-def _fold(text: str) -> str:
-    """Bỏ dấu tiếng Việt + lowercase để bắt cả dạng có dấu và không dấu."""
-    decomposed = unicodedata.normalize("NFD", text.lower())
+def _fold(text) -> str:
+    decomposed = unicodedata.normalize("NFD", _text(text).lower())
     return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def _keyword_hit(haystack: str, keyword: str) -> bool:
+    key = _fold(keyword)
+    if key == "%":
+        return "%" in haystack
+    # Word boundary tránh các hit kiểu 'hoan' trong 'hoàn thành'/'bao cao'.
+    return re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", haystack) is not None
+
+
+def _evidence_has_uncertain(evidence) -> bool:
+    if not evidence:
+        return False
+    if isinstance(evidence, dict):
+        value = evidence.get("uncertain", evidence.get("uncertain_items"))
+        if isinstance(value, (list, tuple, dict, str)):
+            return bool(value)
+        return False
+    if isinstance(evidence, (list, tuple)):
+        # Cho phép caller truyền trực tiếp mảng uncertain.
+        return any(isinstance(x, dict) and x.get("reason") for x in evidence)
+    return False
 
 
 def should_audit(
     task_text: str,
     output_summary: str = "",
-    evidence: dict | None = None,
+    evidence=None,
     has_write_action: bool = False,
+    verification_problems=None,
 ) -> tuple[bool, list[str]]:
-    """Trả về (có_chạy_auditor, lý_do). Chạy auditor khi task rủi ro:
-    có tiền/duyệt/quy chế/giao dịch ghi, solver khai uncertain, hoặc harness
-    đã thực hiện hành động ghi lên web/GUI/DB. Task thuần định dạng thì bỏ qua
-    để tiết kiệm token."""
+    """Chỉ kích hoạt auditor khi rủi ro cao; không dùng substring tràn lan.
+
+    ``verification_problems`` là tùy chọn để giữ tương thích caller cũ. Lỗi
+    placeholder/JSON hỏng/missing output là rủi ro cao; output summary chỉ dùng
+    để phát hiện marker rõ ràng, không quét từ khóa tiền tệ trong nội dung.
+    """
     reasons: list[str] = []
-    haystack = _fold(task_text + "\n" + output_summary)
-    hit = [kw for kw in _RISKY_KEYWORDS if _fold(kw) in haystack]
-    if hit:
-        reasons.append("task chứa từ khóa rủi ro: " + ", ".join(sorted(set(hit))[:6]))
-    if evidence and evidence.get("uncertain"):
-        reasons.append("solver khai báo uncertain không rỗng")
+    folded_task = _fold(task_text)
+    hits = sorted({kw for kw in _RISKY_KEYWORDS if _keyword_hit(folded_task, kw)})
+    if hits:
+        reasons.append("task có tín hiệu rủi ro: " + ", ".join(hits[:6]))
+    folded_output = _fold(output_summary)
+    if any(marker in folded_output for marker in ("__pending__", "placeholder", "todo", "tbd")):
+        reasons.append("output có marker placeholder rõ ràng")
+    if _evidence_has_uncertain(evidence):
+        reasons.append("solver có uncertain")
     if has_write_action:
-        reasons.append("harness đã thực hiện hành động ghi lên hệ thống")
-    return (len(reasons) > 0, reasons)
+        reasons.append("có hành động ghi/side-effect")
+    if verification_problems:
+        reasons.append("kiểm xác định còn lỗi")
+    return bool(reasons), reasons
